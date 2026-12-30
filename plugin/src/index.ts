@@ -1075,10 +1075,65 @@ export default Plugin.define({
           const preStatus = await readStatus().catch(() => null)
           const activeRoute = preStatus?.active || preStatus?.mode || "UNKNOWN"
 
+          const readyRoutesFromStatus = (st: typeof preStatus, exclude: string): string[] => {
+            if (!st) return []
+            const out: string[] = []
+            if (st.routes?.warp ?? st.warp) out.push("WARP")
+            if (st.routes?.psiphon) out.push("PSIPHON")
+            if (st.routes?.tor ?? st.tor) out.push("TOR")
+            if (st.routes?.lantern) out.push("LANTERN")
+            if (st.options?.custom?.trim() || st.options?.rotateUrl?.trim()) out.push("PROXY")
+            if (st.options?.socks?.trim()) out.push("SOCKS")
+            if (st.routes?.mullvad) out.push("MULLVAD")
+            if (st.routes?.windscribe) out.push("WINDSCRIBE")
+            return out.filter((r) => r !== exclude)
+          }
+
+          const tryApplyAndValidate = async (
+            route: string,
+            res: { ok: boolean; ip?: string; message: string; stopped?: boolean; stopGeneration?: number; instanceId?: string },
+            startedAt: number,
+          ): Promise<"ok" | "stopped" | "failed"> => {
+            if (res.stopped === true) {
+              observeStop(true, res.stopGeneration, stopObservationSeq(), res.instanceId)
+              console.log(`[infinite] ${why}: stopped before rotation`)
+              return "stopped"
+            }
+            if ((await refreshStopGate()) || !stopSnapshotValid(snapshot)) {
+              console.log(`[infinite] ${why}: ignored rotation result after stop`)
+              return "stopped"
+            }
+            let envFailed = false
+            try {
+              await sidecar.applyEnv()
+            } catch (error) {
+              envFailed = true
+              scheduleEnvSyncRetry()
+              const errorMsg = error instanceof Error ? error.message : String(error)
+              console.warn(`[infinite] ${why}: rotation finished on ${route} but proxy env sync failed: ${errorMsg}`)
+            }
+            const elapsed = Date.now() - startedAt
+            if (res.ok && !envFailed) {
+              routeIntel.record(route, true, elapsed)
+              if (res.ip) {
+                validateRotationIp(() => sidecar.checkIp(), res.ip).then((v) => {
+                  if (!v.valid) console.warn(`[infinite] ${why}: IP validation mismatch after rotation`)
+                }).catch(() => {})
+              }
+              console.log(`[infinite] ${why}: ${route} succeeded — ${res.message} (${elapsed}ms)`)
+              return "ok"
+            }
+            routeIntel.record(route, false, elapsed, envFailed ? "unknown" : "http")
+            if (!res.ok) console.warn(`[infinite] ${why}: ${route} failed — ${res.message}`)
+            return "failed"
+          }
+
           const rotateStart = Date.now()
-          let result: { ok: boolean; proxy?: string; ip?: string; tried?: number; message: string; stopped?: boolean; stopGeneration?: number; instanceId?: string }
+          let primaryOutcome: "ok" | "stopped" | "failed" = "failed"
           try {
-            result = await sidecar.rotate(snapshot.generation)
+            const result = await sidecar.rotate(snapshot.generation)
+            markRotationDone()
+            primaryOutcome = await tryApplyAndValidate(activeRoute, result, rotateStart)
           } catch (rotateError) {
             const errorMsg = rotateError instanceof Error ? rotateError.message : String(rotateError)
             const kind = RouteIntelligence.classify(rotateError)
@@ -1086,48 +1141,34 @@ export default Plugin.define({
             const delay = RouteIntelligence.retryDelay(kind, 0)
             console.warn(`[infinite] ${why}: rotation failed (${kind}, adaptive delay ${delay}ms): ${errorMsg}`)
             scheduleEnvSyncRetry()
-            return false
           }
-          markRotationDone()
 
-          if (result.stopped === true) {
-            observeStop(true, result.stopGeneration, stopObservationSeq(), result.instanceId)
-            console.log(`[infinite] ${why}: stopped before rotation`)
-            return false
+          if (primaryOutcome === "ok") return true
+          if (primaryOutcome === "stopped") return false
+
+          // Primary route failed: test all other ready routes in RouteIntelligence order and pick the first winner.
+          const candidates = routeIntel.rank(readyRoutesFromStatus(preStatus, activeRoute))
+          if (candidates.length > 0) {
+            console.log(`[infinite] ${why}: ${activeRoute} failed, testing fallback routes: ${candidates.join(", ")}`)
           }
-          if ((await refreshStopGate()) || !stopSnapshotValid(snapshot)) {
-            console.log(`[infinite] ${why}: ignored rotation result after stop`)
-            return false
-          }
-          let envFailed = false
-          try {
-            await sidecar.applyEnv()
-          } catch (error) {
-            envFailed = true
-            scheduleEnvSyncRetry()
-            const errorMsg = error instanceof Error ? error.message : String(error)
-            console.warn(`[infinite] ${why}: rotation finished but proxy env sync failed: ${errorMsg}`)
-          }
-          if (result.ok) {
-            if (envFailed) {
-              routeIntel.record(activeRoute, false, Date.now() - rotateStart, "unknown")
+          for (const candidate of candidates) {
+            if (stopRequested(snapshot) || controller.signal.aborted || (await refreshStopGate()) || !stopSnapshotValid(snapshot)) {
               return false
             }
-            const elapsed = Date.now() - rotateStart
-            routeIntel.record(activeRoute, true, elapsed)
-
-            // Post-rotation IP validation (best-effort, never blocks).
-            if (result.ip) {
-              validateRotationIp(() => sidecar.checkIp(), result.ip).then((v) => {
-                if (!v.valid) console.warn(`[infinite] ${why}: IP validation mismatch after rotation`)
-              }).catch(() => {})
+            const candStart = Date.now()
+            try {
+              await sidecar.setMode(candidate)
+              const candRes = await sidecar.rotate(snapshot.generation)
+              markRotationDone()
+              const outcome = await tryApplyAndValidate(candidate, candRes, candStart)
+              if (outcome === "ok") return true
+              if (outcome === "stopped") return false
+            } catch (candErr) {
+              const kind = RouteIntelligence.classify(candErr)
+              routeIntel.record(candidate, false, Date.now() - candStart, kind)
+              console.warn(`[infinite] ${why}: fallback ${candidate} failed (${kind}): ${candErr instanceof Error ? candErr.message : String(candErr)}`)
             }
-
-            console.log(`[infinite] ${why}: ${result.message} (${elapsed}ms)`)
-            return true
           }
-          routeIntel.record(activeRoute, false, Date.now() - rotateStart, "http")
-          console.warn(`[infinite] ${why}: ${result.message}`)
           return false
         } catch (error) {
           if (!stopRequested()) {
