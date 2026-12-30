@@ -49,25 +49,27 @@ export async function validateRotationIp(
   expectedIp: string | undefined,
 ): Promise<{ valid: boolean; actualIp?: string }> {
   if (!expectedIp) return { valid: true }
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), IP_CHECK_TIMEOUT_MS)
-    try {
-      const res = await checkIp()
-      if (!res.ok || !res.ip) return { valid: true } // can't tell — assume ok
-      const match = res.ip === expectedIp
-      if (!match) {
-        console.warn(
-          `[infinite] rotation-boost: IP mismatch after rotation — expected ${expectedIp}, got ${res.ip}`,
-        )
-      }
-      return { valid: match, actualIp: res.ip }
-    } finally {
-      clearTimeout(timer)
+    const res = await Promise.race([
+      checkIp(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("ip-check timeout")), IP_CHECK_TIMEOUT_MS)
+      }),
+    ])
+    if (!res.ok || !res.ip) return { valid: true } // can't tell — assume ok
+    const match = res.ip === expectedIp
+    if (!match) {
+      console.warn(
+        `[infinite] rotation-boost: IP mismatch after rotation — expected ${expectedIp}, got ${res.ip}`,
+      )
     }
+    return { valid: match, actualIp: res.ip }
   } catch {
     // Validation failure must never block rotation.
     return { valid: true }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 

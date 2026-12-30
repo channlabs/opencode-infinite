@@ -875,6 +875,7 @@ export default Plugin.define({
     let lastRotatedRoute = ""
     let lastRotatedAt = 0
     let sameRouteLimitStreak = 0
+    let preWarmedOnce = false
 
     const stopState = sharedStopState()
     stopState.onStop.add(clearLimitTracking)
@@ -893,6 +894,21 @@ export default Plugin.define({
       } catch {
         return null
       }
+    }
+
+    const readyRoutesFromStatus = (st: Status | null, exclude: string): string[] => {
+      if (!st) return []
+      const out: string[] = []
+      // Prefer Psiphon & cleaner routes first; keep Tor and WARP as last resorts.
+      if (st.routes?.psiphon) out.push("PSIPHON")
+      if (st.routes?.lantern) out.push("LANTERN")
+      if (st.options?.custom?.trim() || st.options?.rotateUrl?.trim()) out.push("PROXY")
+      if (st.options?.socks?.trim()) out.push("SOCKS")
+      if (st.routes?.mullvad) out.push("MULLVAD")
+      if (st.routes?.windscribe) out.push("WINDSCRIBE")
+      if (st.routes?.tor ?? st.tor) out.push("TOR")
+      if (st.routes?.warp ?? st.warp) out.push("WARP")
+      return out.filter((r) => r !== exclude)
     }
     const refreshStopGate = async (): Promise<boolean> => {
       if (disposed || controller.signal.aborted) return true
@@ -1085,21 +1101,6 @@ export default Plugin.define({
           const preStatus = await readStatus().catch(() => null)
           const activeRoute = preStatus?.active || preStatus?.mode || "UNKNOWN"
 
-          const readyRoutesFromStatus = (st: typeof preStatus, exclude: string): string[] => {
-            if (!st) return []
-            const out: string[] = []
-            // Prefer Psiphon & cleaner routes first; keep Tor and WARP as last resorts.
-            if (st.routes?.psiphon) out.push("PSIPHON")
-            if (st.routes?.lantern) out.push("LANTERN")
-            if (st.options?.custom?.trim() || st.options?.rotateUrl?.trim()) out.push("PROXY")
-            if (st.options?.socks?.trim()) out.push("SOCKS")
-            if (st.routes?.mullvad) out.push("MULLVAD")
-            if (st.routes?.windscribe) out.push("WINDSCRIBE")
-            if (st.routes?.tor ?? st.tor) out.push("TOR")
-            if (st.routes?.warp ?? st.warp) out.push("WARP")
-            return out.filter((r) => r !== exclude)
-          }
-
           const tryApplyAndValidate = async (
             route: string,
             res: { ok: boolean; ip?: string; message: string; stopped?: boolean; stopGeneration?: number; instanceId?: string },
@@ -1254,6 +1255,68 @@ export default Plugin.define({
         }
       }
       return ok
+    }
+
+    const preFlightCheckAndHeal = async (
+      why: string,
+    ): Promise<{ ok: boolean; route: string; ip?: string; switched: boolean; message: string }> => {
+      if (disposed || stopRequested()) {
+        return { ok: false, route: "NONE", switched: false, message: "stopped or disposed" }
+      }
+      const st = await readStatus()
+      if (!st) return { ok: false, route: "UNKNOWN", switched: false, message: "sidecar unreachable" }
+      if (st.mode === "NONE") {
+        return { ok: true, route: "NONE", ip: st.ip, switched: false, message: "direct mode" }
+      }
+      const activeRoute = st.active || st.mode || "UNKNOWN"
+      const msgLower = String(st.message || "").toLowerCase()
+      const routeLooksUnhealthy =
+        msgLower.includes("429") || msgLower.includes("refusing") || msgLower.includes("paused")
+
+      const t0 = Date.now()
+      let checkRes: { ok: boolean; ip?: string; message?: string } | null = null
+      if (!routeLooksUnhealthy) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          checkRes = await Promise.race([
+            sidecar.checkIp(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error("check-ip timeout")), 4_000)
+            }),
+          ])
+        } catch {
+          checkRes = null
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+        }
+      }
+
+      const elapsed = Date.now() - t0
+      if (checkRes?.ok && !routeLooksUnhealthy) {
+        routeIntel.record(activeRoute, true, elapsed)
+        return {
+          ok: true,
+          route: activeRoute,
+          ip: checkRes.ip || st.ip,
+          switched: false,
+          message: `healthy (${activeRoute} ${checkRes.ip || st.ip || ""})`.trim(),
+        }
+      }
+
+      routeIntel.record(activeRoute, false, elapsed, checkRes ? "http" : "timeout")
+      console.log(`[infinite] ${why}: ${activeRoute} unhealthy, switching to best available route`)
+      const healed = await rotate(why, true)
+      const after = await readStatus().catch(() => null)
+      const finalRoute = after?.active || after?.mode || activeRoute
+      return {
+        ok: healed,
+        route: finalRoute,
+        ip: after?.ip,
+        switched: healed,
+        message: healed
+          ? `switched to ${finalRoute}${after?.ip ? ` (${after.ip})` : ""}`
+          : `no healthy route found (last: ${finalRoute})`,
+      }
     }
 
     // Core `SessionRunnerRetry.policy` returns `{ retry: false }` for QuotaExceeded before calling
@@ -1661,6 +1724,12 @@ export default Plugin.define({
               ].join("\n")
               break
             }
+            case "check": {
+              const check = await preFlightCheckAndHeal("command /infinite check")
+              const intelLine = `route ranking: ${routeIntel.summary(["PSIPHON", "WARP", "TOR", "PROXY", "LANTERN"])}`
+              text = `infinite: ${check.message}\n${intelLine}`
+              break
+            }
             case "export": {
               const data = await sidecar.exportData()
               text = `infinite: export\n${JSON.stringify(data, null, 2)}`
@@ -1702,6 +1771,10 @@ export default Plugin.define({
           if (await sidecar.ensure()) {
             if (!disposed) {
               await sidecar.applyEnv()
+              if (!preWarmedOnce) {
+                preWarmedOnce = true
+                void preFlightCheckAndHeal("startup-prewarm").catch(() => {})
+              }
               const status = await readStatus().catch(() => null)
               if (status) {
                 const activeRoute = status.active || status.mode || "UNKNOWN"

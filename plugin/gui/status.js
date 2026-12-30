@@ -256,6 +256,11 @@ function renderStatus(view, env, kind) {
                     help: "Probes the exit IP currently in use.",
                     onPress: () => actions.checkIp(),
                 }),
+                button(ui, "inf-check-best", "Check & Pick Best", {
+                    disabled: busy || !!s.rotating,
+                    help: "Checks current route health and switches to the best working route (Psiphon first) if needed.",
+                    onPress: () => actions.checkAndPickBest(),
+                }),
                 button(ui, "inf-status-refresh", "Refresh", { onPress: () => actions.load(true) }),
                 button(ui, "inf-status-copy", "Copy diagnostics", {
                     help: "Copies the mode, the options, the route list and the engine log as text.",

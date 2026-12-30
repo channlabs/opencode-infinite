@@ -1140,6 +1140,60 @@ module.exports = plugin.defineWindow((ctx) => {
         changed.Fire();
     };
 
+    actions.checkAndPickBest = async () => {
+        const st = state.status;
+        const activeRoute = (st && (st.active || st.mode)) || "UNKNOWN";
+        const msgLower = String((st && st.message) || "").toLowerCase();
+        const looksBad = msgLower.includes("429") || msgLower.includes("refusing") || msgLower.includes("paused");
+        state.actionMessage = `Checking ${activeRoute} health\u2026`;
+        state.actionOk = true;
+        changed.Fire();
+
+        let healthy = false;
+        if (!looksBad && st && st.mode !== "NONE") {
+            const chk = await runAction(() => api.checkIp(), "health check failed");
+            if (state.disposed) return;
+            if (chk && chk.ok === true) {
+                healthy = true;
+                state.actionMessage = `Healthy: ${activeRoute} (${chk.ip || st.ip || "ok"})`;
+                state.actionOk = true;
+                changed.Fire();
+                return;
+            }
+        }
+
+        if (!healthy && st) {
+            const routes = st.routes || {};
+            const candidates = [];
+            if (routes.psiphon) candidates.push("PSIPHON");
+            if (routes.lantern) candidates.push("LANTERN");
+            if (routes.tor || st.tor) candidates.push("TOR");
+            if (routes.warp || st.warp) candidates.push("WARP");
+            const ordered = candidates.filter((r) => r !== activeRoute);
+            if (ordered.length === 0 && activeRoute !== "NONE") ordered.push(activeRoute);
+
+            for (const candidate of ordered) {
+                if (state.disposed) return;
+                state.actionMessage = `Testing ${candidate}\u2026`;
+                changed.Fire();
+                const res = await runAction(async () => {
+                    await api.setMode(candidate);
+                    return api.rotate();
+                }, `${candidate} failed`);
+                if (state.disposed) return;
+                if (res && res.ok !== false) {
+                    state.actionMessage = `Switched to ${candidate}: ${res.ip || res.message || "ready"}`;
+                    state.actionOk = true;
+                    await actions.load(true);
+                    return;
+                }
+            }
+            state.actionMessage = "No healthy route found.";
+            state.actionOk = false;
+            await actions.load(true);
+        }
+    };
+
     actions.clearBurned = async () => {
         const res = await runAction(() => api.clearBurned(), "could not forget exits");
         if (state.disposed) return;
