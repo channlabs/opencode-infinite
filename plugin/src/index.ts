@@ -389,6 +389,24 @@ function errorIsFreeLimit(err: unknown): boolean {
   )
 }
 
+function errorIsNetworkDrop(err: unknown): boolean {
+  const rec = asRecord(err)
+  if (!rec) return false
+  const msg = typeof rec.message === "string" ? rec.message.toLowerCase() : ""
+  const data = asRecord(rec.data)
+  const dataMsg = typeof data?.message === "string" ? data.message.toLowerCase() : ""
+  const combined = `${msg} ${dataMsg}`
+  return (
+    combined.includes("econnreset") ||
+    combined.includes("econnrefused") ||
+    combined.includes("etimedout") ||
+    combined.includes("ehostunreach") ||
+    combined.includes("socket connection was closed") ||
+    combined.includes("unable to connect") ||
+    combined.includes("fetch failed")
+  )
+}
+
 function barrenResumeHitLimit(msgsAsc: ReadonlyArray<unknown>, targetId: string): boolean {
   const pos = msgsAsc.findIndex((raw) => {
     const rec = asRecord(raw)
@@ -854,6 +872,9 @@ export default Plugin.define({
       notifyActiveChanged()
     }
     const routeIntel = new RouteIntelligence()
+    let lastRotatedRoute = ""
+    let lastRotatedAt = 0
+    let sameRouteLimitStreak = 0
 
     const stopState = sharedStopState()
     stopState.onStop.add(clearLimitTracking)
@@ -1038,25 +1059,14 @@ export default Plugin.define({
     // One rotation at a time. Wait for any parallel active session (not itself in limit retry
     // and not a probe) to finish before rotating so switching the exit IP never drops it mid-flight.
 
-    // Hand a limit session to the sidecar watch loop. It owns the pending set, rotation and
-    // synthetic resume when it answers `handled: true`; the caller must then skip its own rotate
-    // and resume so the chat is never woken twice. False (watch not running / error) falls back.
-    const handoffLimit = async (sessionID: string | undefined): Promise<boolean> => {
-      if (!sessionID || isProbeSession(sessionID)) return false
-      if (await refreshStopGate()) return false
-      const snapshot = stopSnapshot()
-      if (stopRequested(snapshot)) return false
-      try {
-        const res = await sidecar.requestLimitRecovery(sessionID)
-        if (res.stopped === true) observeStop(true, res.stopGeneration, stopObservationSeq(), res.instanceId)
-        if (stopRequested(snapshot) || sharedStopState().stopped) return false
-        return res.handled === true
-      } catch {
-        return false
-      }
+    // Let the plugin's rotateForLimit + RouteIntelligence multi-route failover handle limit
+    // recovery directly instead of delegating to the sidecar watch loop (which stays stuck on
+    // a failing/429 route without using RouteIntelligence).
+    const handoffLimit = async (_sessionID: string | undefined): Promise<boolean> => {
+      return false
     }
 
-    const rotate = (why: string): Promise<boolean> => {
+    const rotate = (why: string, forceSwitchRoute = false): Promise<boolean> => {
       if (stopRequested()) return Promise.resolve(false)
       if (inflight) return inflight
       inflight = (async () => {
@@ -1078,14 +1088,15 @@ export default Plugin.define({
           const readyRoutesFromStatus = (st: typeof preStatus, exclude: string): string[] => {
             if (!st) return []
             const out: string[] = []
-            if (st.routes?.warp ?? st.warp) out.push("WARP")
+            // Prefer Psiphon & cleaner routes first; keep Tor and WARP as last resorts.
             if (st.routes?.psiphon) out.push("PSIPHON")
-            if (st.routes?.tor ?? st.tor) out.push("TOR")
             if (st.routes?.lantern) out.push("LANTERN")
             if (st.options?.custom?.trim() || st.options?.rotateUrl?.trim()) out.push("PROXY")
             if (st.options?.socks?.trim()) out.push("SOCKS")
             if (st.routes?.mullvad) out.push("MULLVAD")
             if (st.routes?.windscribe) out.push("WINDSCRIBE")
+            if (st.routes?.tor ?? st.tor) out.push("TOR")
+            if (st.routes?.warp ?? st.warp) out.push("WARP")
             return out.filter((r) => r !== exclude)
           }
 
@@ -1128,25 +1139,47 @@ export default Plugin.define({
             return "failed"
           }
 
-          const rotateStart = Date.now()
-          let primaryOutcome: "ok" | "stopped" | "failed" = "failed"
-          try {
-            const result = await sidecar.rotate(snapshot.generation)
-            markRotationDone()
-            primaryOutcome = await tryApplyAndValidate(activeRoute, result, rotateStart)
-          } catch (rotateError) {
-            const errorMsg = rotateError instanceof Error ? rotateError.message : String(rotateError)
-            const kind = RouteIntelligence.classify(rotateError)
-            routeIntel.record(activeRoute, false, Date.now() - rotateStart, kind)
-            const delay = RouteIntelligence.retryDelay(kind, 0)
-            console.warn(`[infinite] ${why}: rotation failed (${kind}, adaptive delay ${delay}ms): ${errorMsg}`)
-            scheduleEnvSyncRetry()
+          // Track repeated free-limit hits on the same route (e.g. WARP/TOR connecting to burned IPs).
+          if (activeRoute === lastRotatedRoute && Date.now() - lastRotatedAt < 90_000) {
+            sameRouteLimitStreak++
+          } else {
+            sameRouteLimitStreak = 1
           }
 
-          if (primaryOutcome === "ok") return true
+          const skipToFallback =
+            (forceSwitchRoute || ((activeRoute === "WARP" || activeRoute === "TOR") && sameRouteLimitStreak >= 2)) &&
+            readyRoutesFromStatus(preStatus, activeRoute).length > 0
+
+          const rotateStart = Date.now()
+          let primaryOutcome: "ok" | "stopped" | "failed" = "failed"
+          if (skipToFallback) {
+            routeIntel.record(activeRoute, false, 0, forceSwitchRoute ? "reset" : "http")
+            console.log(
+              `[infinite] ${why}: ${activeRoute} ${forceSwitchRoute ? "dropped socket" : `hit free-limit ${sameRouteLimitStreak}x in a row`}, switching to cleaner route`,
+            )
+          } else {
+            try {
+              const result = await sidecar.rotate(snapshot.generation)
+              markRotationDone()
+              primaryOutcome = await tryApplyAndValidate(activeRoute, result, rotateStart)
+              if (primaryOutcome === "ok") {
+                lastRotatedRoute = activeRoute
+                lastRotatedAt = Date.now()
+                return true
+              }
+            } catch (rotateError) {
+              const errorMsg = rotateError instanceof Error ? rotateError.message : String(rotateError)
+              const kind = RouteIntelligence.classify(rotateError)
+              routeIntel.record(activeRoute, false, Date.now() - rotateStart, kind)
+              const delay = RouteIntelligence.retryDelay(kind, 0)
+              console.warn(`[infinite] ${why}: rotation failed (${kind}, adaptive delay ${delay}ms): ${errorMsg}`)
+              scheduleEnvSyncRetry()
+            }
+          }
+
           if (primaryOutcome === "stopped") return false
 
-          // Primary route failed: test all other ready routes in RouteIntelligence order and pick the first winner.
+          // Primary route failed or kept hitting limits: test all other ready routes in RouteIntelligence order.
           const candidates = routeIntel.rank(readyRoutesFromStatus(preStatus, activeRoute))
           if (candidates.length > 0) {
             console.log(`[infinite] ${why}: ${activeRoute} failed, testing fallback routes: ${candidates.join(", ")}`)
@@ -1161,7 +1194,12 @@ export default Plugin.define({
               const candRes = await sidecar.rotate(snapshot.generation)
               markRotationDone()
               const outcome = await tryApplyAndValidate(candidate, candRes, candStart)
-              if (outcome === "ok") return true
+              if (outcome === "ok") {
+                lastRotatedRoute = candidate
+                lastRotatedAt = Date.now()
+                sameRouteLimitStreak = 0
+                return true
+              }
               if (outcome === "stopped") return false
             } catch (candErr) {
               const kind = RouteIntelligence.classify(candErr)
@@ -1185,7 +1223,11 @@ export default Plugin.define({
 
     // The retry hook and the failed-event handler can both observe the same limit; share the
     // rotation result per session for a few seconds so it never rotates twice for one failure.
-    const rotateForLimit = async (why: string, sessionID: string | undefined): Promise<boolean> => {
+    const rotateForLimit = async (
+      why: string,
+      sessionID: string | undefined,
+      forceSwitchRoute = false,
+    ): Promise<boolean> => {
       if (await refreshStopGate()) return false
       const gate = stopSnapshot()
       if (stopRequested(gate)) return false
@@ -1201,7 +1243,7 @@ export default Plugin.define({
           return prev.ok && stopSnapshotValid(gate)
         }
       }
-      const ok = await rotate(why)
+      const ok = await rotate(why, forceSwitchRoute)
       if (!stopSnapshotValid(gate)) return false
       if (sessionID) {
         recentLimitRotations.set(sessionID, { at: Date.now(), ok, epoch: gate.epoch, generation: gate.generation })
@@ -1218,11 +1260,26 @@ export default Plugin.define({
     // this hook unless `OPENCODE_INFINITE_FREE_FALLBACK` is set, so normal `provider.free-limit`
     // recovery runs through the `session.execution.failed` event subscription below.
     await ctx.session.hook("retry", async (event) => {
-      if (event.error.type !== LIMIT) return
+      const isLimit = event.error.type === LIMIT
+      const isNetDrop = !isLimit && errorIsNetworkDrop(event.error)
+      if (!isLimit && !isNetDrop) return
       await refreshStopGate()
       const gate = stopSnapshot()
       if (stopRequested(gate)) {
         event.decision = { retry: false }
+        return
+      }
+      if (isNetDrop) {
+        const st = await readStatus().catch(() => null)
+        if (!st || !st.proxy || st.options?.auto === false) return
+        const ok = await rotateForLimit(`network-retry ${event.sessionID}`, event.sessionID, true)
+        if (!stopSnapshotValid(gate) || stopRequested(gate) || (await refreshStopGate())) {
+          event.decision = { retry: false }
+          return
+        }
+        if (ok) {
+          event.decision = { retry: true, delay: 300 }
+        }
         return
       }
       if (event.sessionID && !isProbeSession(event.sessionID)) {
