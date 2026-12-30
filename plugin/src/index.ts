@@ -19,6 +19,8 @@ import {
   stopSnapshotValid,
   type StopSnapshot,
 } from "./stop-gate"
+import { RouteIntelligence } from "./route-intelligence"
+import { throttleRotation, markRotationDone, validateRotationIp } from "./rotation-boost"
 
 const LIMIT = "provider.free-limit"
 const RESUME_COOLDOWN_MS = 10_000
@@ -851,6 +853,8 @@ export default Plugin.define({
       sharedResumeState().lastResume.clear()
       notifyActiveChanged()
     }
+    const routeIntel = new RouteIntelligence()
+
     const stopState = sharedStopState()
     stopState.onStop.add(clearLimitTracking)
     // A reloaded plugin that joins an already-stopped sidecar starts with an empty resume cache;
@@ -1062,15 +1066,30 @@ export default Plugin.define({
           if (stopRequested(snapshot)) return false
           const ready = await waitForOtherSessions(why, controller.signal)
           if (!ready || controller.signal.aborted || !stopSnapshotValid(snapshot)) return false
+
+          // Throttle: prevent hammering the sidecar with rapid rotations.
+          await throttleRotation()
+          if (stopRequested(snapshot)) return false
+
+          // Identify active route for intelligence tracking.
+          const preStatus = await readStatus().catch(() => null)
+          const activeRoute = preStatus?.active || preStatus?.mode || "UNKNOWN"
+
+          const rotateStart = Date.now()
           let result: { ok: boolean; proxy?: string; ip?: string; tried?: number; message: string; stopped?: boolean; stopGeneration?: number; instanceId?: string }
           try {
             result = await sidecar.rotate(snapshot.generation)
           } catch (rotateError) {
             const errorMsg = rotateError instanceof Error ? rotateError.message : String(rotateError)
-            console.warn(`[infinite] ${why}: rotation request failed (connection issue): ${errorMsg}`)
+            const kind = RouteIntelligence.classify(rotateError)
+            routeIntel.record(activeRoute, false, Date.now() - rotateStart, kind)
+            const delay = RouteIntelligence.retryDelay(kind, 0)
+            console.warn(`[infinite] ${why}: rotation failed (${kind}, adaptive delay ${delay}ms): ${errorMsg}`)
             scheduleEnvSyncRetry()
             return false
           }
+          markRotationDone()
+
           if (result.stopped === true) {
             observeStop(true, result.stopGeneration, stopObservationSeq(), result.instanceId)
             console.log(`[infinite] ${why}: stopped before rotation`)
@@ -1090,10 +1109,24 @@ export default Plugin.define({
             console.warn(`[infinite] ${why}: rotation finished but proxy env sync failed: ${errorMsg}`)
           }
           if (result.ok) {
-            if (envFailed) return false
-            console.log(`[infinite] ${why}: ${result.message}`)
+            if (envFailed) {
+              routeIntel.record(activeRoute, false, Date.now() - rotateStart, "unknown")
+              return false
+            }
+            const elapsed = Date.now() - rotateStart
+            routeIntel.record(activeRoute, true, elapsed)
+
+            // Post-rotation IP validation (best-effort, never blocks).
+            if (result.ip) {
+              validateRotationIp(() => sidecar.checkIp(), result.ip).then((v) => {
+                if (!v.valid) console.warn(`[infinite] ${why}: IP validation mismatch after rotation`)
+              }).catch(() => {})
+            }
+
+            console.log(`[infinite] ${why}: ${result.message} (${elapsed}ms)`)
             return true
           }
+          routeIntel.record(activeRoute, false, Date.now() - rotateStart, "http")
           console.warn(`[infinite] ${why}: ${result.message}`)
           return false
         } catch (error) {
@@ -1183,7 +1216,16 @@ export default Plugin.define({
       // A failed rotation must not re-run the turn on the same limited IP: that is the one
       // "continue" the user sees while the free limit is still there. A later event or the
       // user's next send can rotate again from a clean attempt.
-      event.decision = ok ? { retry: true, delay: 0 } : { retry: false }
+      if (ok) {
+        // Use adaptive delay: if the route just recovered from failures, add a small buffer.
+        const status = await readStatus().catch(() => null)
+        const route = status?.active || status?.mode || "UNKNOWN"
+        const stats = routeIntel.statsFor(route)
+        const adaptiveDelay = stats.failures > 0 && stats.successRate < 0.8 ? 500 : 0
+        event.decision = { retry: true, delay: adaptiveDelay }
+      } else {
+        event.decision = { retry: false }
+      }
     })
 
     // Track active sessions and handle auto-resume fallback. Rotations run off the event loop so
@@ -1526,8 +1568,12 @@ export default Plugin.define({
               text = `infinite: export\n${JSON.stringify(data, null, 2)}`
               break
             }
-            default:
-              text = `infinite\n${statusText((await readStatus()) ?? (await sidecar.status()))}`
+            default: {
+              const s = (await readStatus()) ?? (await sidecar.status())
+              const intelLine = `route ranking: ${routeIntel.summary(["WARP", "TOR", "PROXY", "PSIPHON", "LANTERN"])}`
+              text = `infinite\n${statusText(s)}\n${intelLine}`
+              break
+            }
           }
             await ctx.session.prompt({ sessionID, text, delivery })
           } catch (error) {
@@ -1546,37 +1592,51 @@ export default Plugin.define({
     let watchdogBusy = false
     let lastWarpCheckTime = 0
     let warpConnectionFailCount = 0
-    
+    let watchdogTicks = 0
+
     const watchdog = setInterval(() => {
       if (watchdogBusy || disposed) return
       watchdogBusy = true
       void (async () => {
         try {
           if (disposed) return
+          watchdogTicks++
           if (await sidecar.ensure()) {
             if (!disposed) {
               await sidecar.applyEnv()
-              // Check WARP connection stability if WARP mode is active
               const status = await readStatus().catch(() => null)
-              if (status && (status.mode === "WARP" || status.active === "WARP")) {
-                lastWarpCheckTime = Date.now()
-                // Reset failure count on successful status check
-                if (warpConnectionFailCount > 0) {
-                  warpConnectionFailCount = 0
-                  console.log("[infinite] WARP connection recovered")
+              if (status) {
+                const activeRoute = status.active || status.mode || "UNKNOWN"
+                // WARP stability tracking
+                if (activeRoute === "WARP") {
+                  lastWarpCheckTime = Date.now()
+                  if (warpConnectionFailCount > 0) {
+                    warpConnectionFailCount = 0
+                    routeIntel.record("WARP", true, 0)
+                    console.log("[infinite] WARP connection recovered")
+                  }
+                }
+                // Log route ranking every ~2 minutes (12 ticks × 10s)
+                if (watchdogTicks % 12 === 0) {
+                  const summary = routeIntel.summary(["WARP", "TOR", "PROXY", "PSIPHON", "LANTERN"])
+                  if (summary) console.log(`[infinite] route ranking: ${summary}`)
                 }
               }
             }
             return
           }
-          // Sidecar not healthy - increment WARP fail count if in WARP mode
+          // Sidecar not healthy
           const status = await readStatus().catch(() => null)
-          if (status && (status.mode === "WARP" || status.active === "WARP")) {
-            warpConnectionFailCount++
-            const timeSinceLastCheck = Date.now() - lastWarpCheckTime
-            if (timeSinceLastCheck > 30_000) {
-              console.warn(`[infinite] WARP connection unstable (failed ${warpConnectionFailCount}x in ${timeSinceLastCheck}ms)`)
-              lastWarpCheckTime = Date.now()
+          const activeRoute = status?.active || status?.mode
+          if (activeRoute) {
+            routeIntel.record(activeRoute, false, 0, "refused")
+            if (activeRoute === "WARP") {
+              warpConnectionFailCount++
+              const timeSinceLastCheck = Date.now() - lastWarpCheckTime
+              if (timeSinceLastCheck > 30_000) {
+                console.warn(`[infinite] WARP connection unstable (failed ${warpConnectionFailCount}x in ${timeSinceLastCheck}ms)`)
+                lastWarpCheckTime = Date.now()
+              }
             }
           }
           if (!disposed) sidecar.clearEnv()
