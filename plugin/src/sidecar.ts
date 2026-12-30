@@ -213,7 +213,9 @@ export class Sidecar {
       )
     }
     if (this.stopped) return
-    let spawnError: Error | null = null
+    // Ref object: a plain `let` stays narrowed to `null` in control-flow analysis
+    // because the assignment happens inside a closure.
+    const spawnErrorRef: { error: Error | null } = { error: null }
     const child = spawn(binary, [], {
       stdio: "ignore",
       windowsHide: true,
@@ -229,7 +231,7 @@ export class Sidecar {
       }
     }
     child.on("error", (error) => {
-      spawnError = error instanceof Error ? error : new Error(String(error))
+      spawnErrorRef.error = error instanceof Error ? error : new Error(String(error))
       if (this.child === child) this.child = null
     })
     child.on("exit", () => {
@@ -241,7 +243,7 @@ export class Sidecar {
         killSpawned()
         return
       }
-      if (spawnError) throw new Error(`infinite: sidecar failed to start: ${spawnError.message}`)
+      if (spawnErrorRef.error) throw new Error(`infinite: sidecar failed to start: ${spawnErrorRef.error.message}`)
       if (await this.healthy()) {
         if (this.stopped) {
           killSpawned()
@@ -254,7 +256,7 @@ export class Sidecar {
         killSpawned()
         return
       }
-      if (!this.child && !spawnError) {
+      if (!this.child && !spawnErrorRef.error) {
         throw new Error("infinite: sidecar exited before it answered on 127.0.0.1:18130")
       }
       await sleep(150)

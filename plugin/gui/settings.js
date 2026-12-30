@@ -393,14 +393,14 @@ function basicPage(view, env) {
             ]),
             row(ui, "inf-row-attempts", "Attempts per rotation",
                 "IPs to test before stopping (15-50, default 15).", [
-                ui.box({ w: 72, shrink: false }, [field(ui, editors.attempts, "15", { label: "Attempts", w: "full", disabled: !!opt.rotateForever })]),
+                ui.box({ w: 72, shrink: false }, [field(ui, editors.attempts, "20", { label: "Attempts", w: "full", disabled: !!opt.rotateForever })]),
                 button(ui, "inf-attempts-save", "Save", {
                     variant: "primary",
                     minW: 68,
                     disabled: busy || !!opt.rotateForever,
                     onPress: () => {
                         const raw = parseInt(readEditor(editors, "attempts").trim(), 10);
-                        const attempts = Number.isFinite(raw) ? Math.max(15, Math.min(50, raw)) : 15;
+                        const attempts = Number.isFinite(raw) ? Math.max(15, Math.min(50, raw)) : 20;
                         actions.saveOptions({ attempts });
                     },
                 }),

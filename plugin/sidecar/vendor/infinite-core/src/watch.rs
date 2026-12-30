@@ -1453,7 +1453,7 @@ async fn trigger_rotate_async(
     let start_msg = format!("{why}, changing the IPâ€¦");
     let _ = auto_status(start_msg.clone(), None, None);
     let opts = get_options().unwrap_or(Value::Null);
-    let budget = opts["attempts"].as_i64().unwrap_or(15);
+    let budget = opts["attempts"].as_i64().unwrap_or(20);
     let forever = opts["rotateForever"].as_bool().unwrap_or(false);
     if stop_changed(stop_gen) {
         let _ = unlock_epoch(epoch);

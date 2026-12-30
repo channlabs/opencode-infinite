@@ -128,7 +128,7 @@ function statusText(s: Status): string {
     `proxy: ${s.proxy ?? "(direct)"}`,
     `rotating: ${s.rotating ? "yes" : "no"} / recovering: ${s.recovering ? "yes" : "no"} / blocked: ${s.blocked ? "yes" : "no"}`,
     `spent exits: ${s.burned}`,
-    `auto-rotate: ${o.auto === false ? "off" : "on"} / attempts: ${o.attempts ?? 15}`,
+    `auto-rotate: ${o.auto === false ? "off" : "on"} / attempts: ${o.attempts ?? 20}`,
     `rotate until it works: ${o.rotateForever ? "on" : "off"} / auto-resume goal: ${o.autoResumeGoal ? "on" : "off"}`,
     `warp stable: ${o.warpStable ? "on" : "off"} / fail closed: ${o.failClosed ? "on" : "off"}`,
     `warp tunnel: ${s.warp ? "ready" : "not available"} / tor: ${s.tor ? "active" : "not active"} / auto route: ${o.autoRoute ? "on" : "off"}`,

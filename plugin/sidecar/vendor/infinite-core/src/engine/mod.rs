@@ -257,7 +257,7 @@ pub fn pending_take_all() -> Vec<String> {
 fn attempts_of(v: Option<&Value>) -> i64 {
     match v.and_then(|x| x.as_f64()) {
         Some(n) if n.is_finite() => (n.round() as i64).clamp(15, 50),
-        _ => 15,
+        _ => 20,
     }
 }
 
@@ -341,7 +341,7 @@ pub(self) fn load_saved() -> Saved {
             mode: "NONE".into(),
             auto: true,
             auto_route: true,
-            attempts: 15,
+            attempts: 20,
             ..Saved::default()
         },
     };
@@ -986,7 +986,7 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
     let mut turning_off = false;
     let mut turning_auto_off = false;
     let mut fail_closed_off = false;
-    let mut effective_attempts = 15i64;
+    let mut effective_attempts = 20i64;
     try_update_saved(|s| {
         let next_auto = next["auto"].as_bool().unwrap_or(true);
         turning_auto_off = s.auto && !next_auto;

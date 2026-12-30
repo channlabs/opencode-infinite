@@ -109,7 +109,7 @@ export function panelLines(s: StatusLite | null, totalTokens?: number, update?: 
     `mode: ${s.mode}${engine}`,
     `exit: ${s.blocked ? "blocked" : s.ip || (s.active === "NONE" ? "direct" : "no exit yet")}`,
     `proxy: ${s.proxy ?? "(direct)"}`,
-    `auto-rotate: ${o.auto === false ? "off" : "on"} · attempts ${o.attempts ?? 15}`,
+    `auto-rotate: ${o.auto === false ? "off" : "on"} · attempts ${o.attempts ?? 20}`,
     `burned exits: ${s.burned}`,
   ]
   if (s.rotating) lines.push("rotating…")

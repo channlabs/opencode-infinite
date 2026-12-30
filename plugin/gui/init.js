@@ -68,7 +68,7 @@ module.exports = plugin.defineWindow((ctx) => {
     // Host-owned editors: created once, in a fixed order, so hot reload keeps their text.
     const editors = {
         country: ctx.CreateEditor(""),
-        attempts: ctx.CreateEditor("15"),
+        attempts: ctx.CreateEditor("20"),
         proxyList: ctx.CreateEditor(""),
         proxyListUrl: ctx.CreateEditor(""),
         rotateUrl: ctx.CreateEditor(""),
@@ -301,7 +301,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function syncEditorsFromState() {
         const o = state.options || {};
         syncEditor("country", o.country || "");
-        syncEditor("attempts", String(o.attempts ?? 15));
+        syncEditor("attempts", String(o.attempts ?? 20));
         syncEditor("proxyList", o.custom || "");
         syncEditor("rotateUrl", o.rotateUrl || "");
         syncEditor("socksList", o.socks || "");
