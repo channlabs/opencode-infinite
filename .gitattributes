@@ -1,0 +1,7 @@
+# The plugin update manifest is signed byte-for-byte (plugin-update.json.sig). A checkout must
+# never rewrite its line endings: on Windows with core.autocrlf the signature stops verifying.
+plugin-update.json -text
+plugin-update.json.sig -text
+# Shell scripts must stay LF (dash rejects CR); PowerShell scripts stay CRLF.
+*.sh text eol=lf
+*.ps1 text eol=crlf

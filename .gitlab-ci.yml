@@ -1,0 +1,161 @@
+# CI for the OpenCode Infinite plugin (main branch).
+# The Rune/Electron desktop CI lives on the `desktop` branch, together with the app it builds.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG =~ /^plugin-v/
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - when: never
+
+stages:
+  - test
+  - build
+  - package
+
+.plugin-test-rules: &plugin-test-rules
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG =~ /^plugin-v/
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+"plugin tests":
+  stage: test
+  image: oven/bun:1.4.4
+  tags:
+    - selfhosted
+  <<: *plugin-test-rules
+  script:
+    - cd plugin
+    - bun test
+
+"sidecar tests":
+  stage: test
+  image: rust:1.100-bookworm
+  tags:
+    - selfhosted
+  <<: *plugin-test-rules
+  variables:
+    # GitLab only caches paths inside the project dir; the image's /usr/local/cargo is never saved.
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/target
+    CARGO_TERM_COLOR: always
+  cache:
+    key: cargo-sidecar
+    paths:
+      - .cargo-home/registry/index
+      - .cargo-home/registry/cache
+      - .cargo-home/git/db
+      - target
+  script:
+    - cd plugin/sidecar
+    - cargo test --locked
+
+# Release packaging dry run: proves package-release.mjs still builds the zip with the expected
+# layout on every MR/tag, without signing (--no-sign; the release key is offline and never in CI)
+# and without publishing (no --publish, no GITLAB_TOKEN use). Binaries are git-ignored build
+# artifacts, so --allow-missing-binaries packs anyway; the layout check below is the real gate.
+"release package dry-run":
+  stage: package
+  image: oven/bun:1.4.4
+  tags:
+    - selfhosted
+  <<: *plugin-test-rules
+  script:
+    - mkdir -p "$CI_PROJECT_DIR/dist"
+    - node plugin/scripts/package-release.mjs --no-sign --allow-missing-binaries --out-dir "$CI_PROJECT_DIR/dist"
+    - |
+      set -eu
+      version=$(node -p "require('./plugin/package.json').version")
+      zip="$CI_PROJECT_DIR/dist/opencode-infinite-plugin-$version.zip"
+      test -s "$zip"
+      test -s "$CI_PROJECT_DIR/dist/SHA256SUMS"
+      grep -q "opencode-infinite-plugin-$version.zip" "$CI_PROJECT_DIR/dist/SHA256SUMS"
+      cat > /tmp/check-zip.js <<'JS'
+      const fs = require("fs");
+      const buf = fs.readFileSync(process.argv[2]);
+      let eocd = -1;
+      for (let i = buf.length - 22; i >= 0; i--) { if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; } }
+      const count = buf.readUInt16LE(eocd + 10);
+      let off = buf.readUInt32LE(eocd + 16);
+      const names = new Set();
+      for (let i = 0; i < count; i++) {
+        const nl = buf.readUInt16LE(off + 28), xl = buf.readUInt16LE(off + 30), cl = buf.readUInt16LE(off + 32);
+        names.add(buf.toString("utf8", off + 46, off + 46 + nl));
+        off += 46 + nl + xl + cl;
+      }
+      const required = [
+        "plugin/install.ps1",
+        "plugin/install.sh",
+        "plugin/package.json",
+        "plugin/src/update.ts",
+        "plugin/gui/update.js",
+        "agents/example.md",
+      ];
+      const missing = required.filter((r) => !names.has(r));
+      const leaked = [...names].filter((n) => n.includes("/target/") || n.includes("node_modules/"));
+      if (missing.length || leaked.length) {
+        console.error(`release zip layout broken: missing=${missing} leaked=${leaked}`);
+        process.exit(1);
+      }
+      console.log(`release zip layout ok (${names.size} entries)`);
+      JS
+      bun /tmp/check-zip.js "$zip"
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - dist/opencode-infinite-plugin-*.zip
+      - dist/SHA256SUMS
+
+# Linux release sidecar: the artifact install.sh expects when a release zip is
+# installed on Linux/macOS without a local Rust toolchain. Only on tags/web so
+# merge-request pipelines stay fast; artifacts ride the tag pipeline.
+"sidecar build linux":
+  stage: build
+  image: rust:1.100-bookworm
+  tags:
+    - selfhosted
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^plugin-v/
+    - if: $CI_PIPELINE_SOURCE == "web"
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/target
+    CARGO_TERM_COLOR: always
+  cache:
+    key: cargo-sidecar
+    paths:
+      - .cargo-home/registry/index
+      - .cargo-home/registry/cache
+      - .cargo-home/git/db
+      - target
+  script:
+    - cd plugin/sidecar
+    - cargo build --release --locked
+    - mkdir -p bin
+    - cp "$CARGO_TARGET_DIR/release/infinite-sidecar" bin/infinite-sidecar
+    - chmod +x bin/infinite-sidecar
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - plugin/sidecar/bin/infinite-sidecar
+
+# macOS: prepared, not runnable until a runner tagged `macos` exists. The job is
+# allow_failure and manual-only so it never breaks the current pipeline; run it
+# by hand (Web > Run pipeline > play) once such a runner is registered.
+"sidecar tests macos":
+  stage: test
+  tags:
+    - macos
+  allow_failure: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/target
+  script:
+    - cd plugin
+    - bun test
+    - cd sidecar
+    - cargo test --locked
+    - cargo build --release --locked
